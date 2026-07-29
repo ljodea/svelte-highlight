@@ -31,6 +31,10 @@
   import { createEventDispatcher, onMount, tick } from "svelte";
   import { extendLines } from "./engine.js";
   import { ensureRegistered, registry } from "./registry.js";
+  import {
+    createCompletedHtmlBuffer,
+    shouldRematerializeHighlighted,
+  } from "./stream-highlighted.js";
 
   // Lines between sealed chunks. Once a chunk fills, its line spans are
   // joined into one immutable HTML string and never touched again - keyed
@@ -75,13 +79,15 @@
   // Sealed (finished, immutable) chunks of `SEAL_CHUNK_LINES` line spans
   // each, pre-joined into one HTML string apiece - `sealedChunks` is never
   // mutated in place, only appended to, and past entries are never rebuilt.
-  // `sealedHtml` mirrors the same sealed prefix as plain (wrapper-free) HTML,
-  // appended once per sealed chunk, so `highlighted` below is O(tail) per
-  // repaint instead of rejoining every line streamed so far.
   /** @type {string[]} */
   let sealedChunks = [];
-  let sealedHtml = "";
   let sealedLineCount = 0;
+  // Append-only completed line HTML for the `highlight` event payload. New
+  // completed lines are concatenated in O(line) work; the full string is not
+  // rebuilt from the sealed prefix every animation frame (that was O(n) per
+  // frame → O(n²) over a stream of length n). Preview-only frames reuse the
+  // last rematerialized value while split rendering paints the live tail.
+  const completedHtml = createCompletedHtmlBuffer();
   // Completed lines not yet folded into a sealed chunk - bounded by
   // `SEAL_CHUNK_LINES`, so touching it every repaint stays O(1).
   /** @type {string[]} */
@@ -106,8 +112,8 @@
     finalizedOpenScopes = [];
     renderedCommittedCount = 0;
     sealedChunks = [];
-    sealedHtml = "";
     sealedLineCount = 0;
+    completedHtml.reset();
     unsealedLines = [];
     tailLines = [];
   }
@@ -119,15 +125,12 @@
   function sealChunk() {
     const chunkLines = unsealedLines.slice(0, SEAL_CHUNK_LINES);
     let domHtml = "";
-    let plainHtml = "";
     for (let li = 0; li < chunkLines.length; li++) {
       const i = sealedLineCount + li;
       const sep = i > 0 ? "\n" : "";
       domHtml += `${sep}<span class="highlight-stream-line" data-line="${i}">${chunkLines[li]}</span>`;
-      plainHtml += sep + chunkLines[li];
     }
     sealedChunks = [...sealedChunks, domHtml];
-    sealedHtml += plainHtml;
     sealedLineCount += chunkLines.length;
     unsealedLines = unsealedLines.slice(SEAL_CHUNK_LINES);
   }
@@ -145,6 +148,7 @@
     } else {
       // Newly committed events (append only tokenizes complete lines).
       const committed = session.events();
+      let completedLinesChanged = false;
       if (committed.length > renderedCommittedCount) {
         const result = extendLines(
           committed.slice(renderedCommittedCount),
@@ -152,8 +156,10 @@
           finalizedPendingHtml,
         );
         if (result.completedLines.length > 0) {
+          completedHtml.appendLines(result.completedLines);
           unsealedLines = unsealedLines.concat(result.completedLines);
           while (unsealedLines.length >= SEAL_CHUNK_LINES) sealChunk();
+          completedLinesChanged = true;
         }
         finalizedPendingHtml = result.pendingHtml;
         finalizedOpenScopes = result.openScopes;
@@ -174,8 +180,27 @@
       }
 
       tailLines = [...unsealedLines, ...previewLines];
-      highlighted =
-        sealedHtml + (sealedLineCount > 0 ? "\n" : "") + tailLines.join("\n");
+
+      // Rematerialize the event payload only when completed lines changed,
+      // before mount (SSR), or on the paths above for `done`. Preview-only
+      // frames keep the previous `highlighted` so the sealed prefix is not
+      // copied every animation frame.
+      if (
+        shouldRematerializeHighlighted({
+          mounted,
+          done: false,
+          completedLinesChanged,
+        })
+      ) {
+        const completed = completedHtml.toString();
+        const preview = previewLines.join("\n");
+        highlighted =
+          completed.length === 0
+            ? preview
+            : preview.length === 0
+              ? completed
+              : `${completed}\n${preview}`;
+      }
     }
 
     dispatch("highlight", { highlighted });
